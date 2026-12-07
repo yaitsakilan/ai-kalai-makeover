@@ -20,13 +20,11 @@ import { showToast, showModal, closeModal, showConfirmDelete } from '../ui.js';
 import { escapeHtml } from '../utils.js';
 import { EMPLOYEE_FORMS, getEmployeeFormKeys } from './employee.js';
 import {
-  renderWifiAttendanceCard,
-  initLiveWifiStatus,
-  loadShopWifiConfig,
-  openCaptureWifiModal, 
-  openWifiSettingsModal, 
-  openQuickWifiPunchModal 
-} from '../wifi.js';
+  renderLocationAttendanceCard,
+  initLiveLocationStatus,
+  loadShopLocation,
+  getCheckInMethod
+} from '../location.js';
 
 export async function renderEmployees() {
   const employees = await fetchEmployees();
@@ -46,8 +44,8 @@ export async function renderEmployees() {
   }
 
   if (window._employeesTab === 'attendance') {
-    await loadShopWifiConfig();
-    initLiveWifiStatus();
+    await loadShopLocation();
+    initLiveLocationStatus();
   }
 
   return `
@@ -61,9 +59,6 @@ export async function renderEmployees() {
           <i class="ti ti-user-plus"></i> Add Employee
         </button>
       ` : window._employeesTab === 'attendance' ? `
-        <button class="btn btn-outline" onclick="window.openCaptureWifiModal()" style="border-color:#d97706; color:#d97706; display:inline-flex; align-items:center; gap:6px;" title="Capture Salon WiFi Router">
-          <i class="ti ti-wifi"></i> Capture Shop WiFi
-        </button>
         <button class="btn btn-gold" onclick="window.openManualAttendanceModal()">
           <i class="ti ti-calendar-plus"></i> Log Manual Attendance
         </button>
@@ -172,7 +167,7 @@ function renderAttendanceTab(employees, attendance) {
   });
 
   return `
-  ${renderWifiAttendanceCard(employees)}
+  ${renderLocationAttendanceCard()}
 
   <div class="card" style="padding:0; overflow:hidden;">
     <div style="padding:16px 20px; border-bottom:1px solid rgba(245,200,66,0.15); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
@@ -193,7 +188,7 @@ function renderAttendanceTab(employees, attendance) {
             <th style="padding:12px 16px;">Check Out</th>
             <th style="padding:12px 16px;">Hours Logged</th>
             <th style="padding:12px 16px;">Status</th>
-            <th style="padding:12px 16px;">WiFi / Network</th>
+            <th style="padding:12px 16px;">Verified</th>
             <th style="padding:12px 16px; text-align:right;">Action</th>
           </tr>
         </thead>
@@ -223,12 +218,15 @@ function renderAttendanceTab(employees, attendance) {
             if (a.status === 'Half-day') badgeClass = 'badge-blue';
             if (a.status === 'Absent' || a.status === 'Rejected') badgeClass = 'badge-red';
 
-            const notes = (a.notes || '').toLowerCase();
-            const wifiBadge = notes.startsWith('wifi verified')
-              ? `<span class="badge badge-green" style="font-size:10.5px; padding:2px 7px; display:inline-flex; align-items:center; gap:3px;" title="${escapeHtml(a.notes)}"><i class="ti ti-wifi"></i> WiFi Verified</span>`
-              : notes.includes('off wifi')
-                ? `<span class="badge badge-amber" style="font-size:10.5px; padding:2px 7px; display:inline-flex; align-items:center; gap:3px;" title="${escapeHtml(a.notes)}"><i class="ti ti-wifi-off"></i> Off WiFi</span>`
-                : `<span class="badge badge-gray" style="font-size:10.5px; padding:2px 7px; display:inline-flex; align-items:center; gap:3px;" title="${escapeHtml(a.notes || 'Manual Entry')}"><i class="ti ti-pencil"></i> Manual Entry</span>`;
+            // Older rows were checked by shop WiFi, newer ones by shop location
+            const [methodClass, methodIcon, methodLabel] = {
+              'location': ['badge-green', 'ti-map-pin-check', 'At Shop'],
+              'off-location': ['badge-amber', 'ti-map-pin-off', 'Away from Shop'],
+              'wifi': ['badge-green', 'ti-wifi', 'WiFi Verified'],
+              'off-wifi': ['badge-amber', 'ti-wifi-off', 'Off WiFi'],
+              'manual': ['badge-gray', 'ti-pencil', 'Manual Entry']
+            }[getCheckInMethod(a.notes)];
+            const methodBadge = `<span class="badge ${methodClass}" style="font-size:10.5px; padding:2px 7px; display:inline-flex; align-items:center; gap:3px;" title="${escapeHtml(a.notes || 'Manual Entry')}"><i class="ti ${methodIcon}"></i> ${methodLabel}</span>`;
 
             return `
             <tr>
@@ -238,7 +236,7 @@ function renderAttendanceTab(employees, attendance) {
               <td style="padding:12px 16px; opacity:0.85;">${outTime}</td>
               <td style="padding:12px 16px; font-weight:600; color:#f5c842;">${hoursStr}</td>
               <td style="padding:12px 16px;"><span class="badge ${badgeClass}" ${a.status === 'Pending' ? 'title="Approve or reject it on the Dashboard"' : ''}>${a.status}</span></td>
-              <td style="padding:12px 16px;">${wifiBadge}</td>
+              <td style="padding:12px 16px;">${methodBadge}</td>
               <td style="padding:12px 16px; text-align:right;">
                 <button class="btn btn-danger btn-icon" onclick="window.handleDeleteAttendance('${a.id}')" style="width:28px; height:28px; padding:0; color:#dc2626;" title="Delete log">
                   <i class="ti ti-trash" style="font-size:12px;"></i>
@@ -723,8 +721,8 @@ window.openManualAttendanceModal = function() {
     </div>
     <div style="margin-top:10px; padding:10px 12px; background:rgba(34,197,94,0.1); border:1px solid rgba(34,197,94,0.3); border-radius:8px;">
       <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:12px; margin:0; font-weight:600; color:#22c55e;">
-        <input type="checkbox" id="ma-wifi-check" checked style="width:16px; height:16px; accent-color:#22c55e;">
-        <span><i class="ti ti-wifi"></i> Verified via Salon WiFi Router</span>
+        <input type="checkbox" id="ma-at-shop-check" checked style="width:16px; height:16px; accent-color:#22c55e;">
+        <span><i class="ti ti-map-pin-check"></i> Marked at shop</span>
       </label>
     </div>
   `, async () => {
@@ -733,7 +731,7 @@ window.openManualAttendanceModal = function() {
     const inTime = document.getElementById('ma-checkin').value;
     const outTime = document.getElementById('ma-checkout').value;
     const status = document.getElementById('ma-status').value;
-    const isWifi = document.getElementById('ma-wifi-check')?.checked ?? true;
+    const isAtShop = document.getElementById('ma-at-shop-check')?.checked ?? true;
 
     const check_in = inTime ? `${date}T${inTime}:00` : null;
     const check_out = outTime ? `${date}T${outTime}:00` : null;
@@ -744,7 +742,7 @@ window.openManualAttendanceModal = function() {
       check_in,
       check_out,
       status,
-      notes: isWifi ? 'WiFi Verified (Manual / Salon Router)' : 'Manual Attendance Entry'
+      notes: isAtShop ? 'Marked at shop (manual entry)' : 'Manual Attendance Entry'
     });
 
     if (result) {
@@ -910,7 +908,7 @@ window.showEmployeePerformance = async function(empId) {
 
     // 1. Attendance Metrics
     const empAttendance = attendanceList.filter(a => a.employee_id === empId);
-    // An off-WiFi check-in the owner hasn't decided yet doesn't count either way
+    // A check-in away from the shop that the owner hasn't decided yet doesn't count either way
     const totalLogs = empAttendance.filter(a => a.status !== 'Pending').length;
     const statusCounts = { Present: 0, Late: 0, 'Half-day': 0, Absent: 0 };
     empAttendance.forEach(a => {

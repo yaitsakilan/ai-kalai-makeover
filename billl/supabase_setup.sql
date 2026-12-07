@@ -245,7 +245,7 @@ CREATE TABLE IF NOT EXISTS monthly_balances (
 );
 
 -- ============================================================
--- 13. SHOP SETTINGS TABLE (Shared Shop WiFi & Config)
+-- 13. SHOP SETTINGS TABLE (Shared Shop Location & Config)
 -- ============================================================
 CREATE TABLE IF NOT EXISTS shop_settings (
   key TEXT PRIMARY KEY,

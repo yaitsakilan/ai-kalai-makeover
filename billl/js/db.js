@@ -1102,7 +1102,7 @@ function saveAttendanceLocally(fullLog) {
 }
 
 // ==========================================
-//  SHOP SETTINGS (shared by every phone, e.g. the shop WiFi)
+//  SHOP SETTINGS (shared by every phone, e.g. the shop location)
 // ==========================================
 
 // Returns the setting's value, or null if it has never been saved. Throws when the database can't be

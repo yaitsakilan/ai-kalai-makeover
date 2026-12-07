@@ -4,18 +4,18 @@ import { formatEmpTag, escapeHtml } from '../utils.js';
 import { calculateModuleStreak } from '../streak.js';
 import { showConfirmDelete } from '../ui.js';
 import { openWhatsAppChat } from '../whatsappBill.js';
-import { getOffWifiReason } from '../wifi.js';
+import { getOffSiteReason } from '../location.js';
 
-// Staff check-ins made away from the shop WiFi, waiting for the owner to approve
+// Staff check-ins made away from the shop, waiting for the owner to approve
 function renderCheckInApprovals(pendingCheckIns, employees) {
   if (!pendingCheckIns.length) return '';
   return `
   <div class="card" style="margin-bottom:20px;">
     <div class="section-title" style="display:flex; justify-content:space-between; align-items:center; width:100%;">
       <span style="display:inline-flex; align-items:center; gap:8px;">
-        <i class="ti ti-wifi-off" style="color:#d97706;font-size:17px"></i> Check-ins to Approve
+        <i class="ti ti-map-pin-off" style="color:#d97706;font-size:17px"></i> Check-ins to Approve
       </span>
-      <span class="badge badge-amber" style="font-size:11px; font-weight:600;">${pendingCheckIns.length} off shop WiFi</span>
+      <span class="badge badge-amber" style="font-size:11px; font-weight:600;">${pendingCheckIns.length} away from shop</span>
     </div>
     ${pendingCheckIns.map(a => {
       const emp = employees.find(e => e.id === a.employee_id);
@@ -27,14 +27,14 @@ function renderCheckInApprovals(pendingCheckIns, employees) {
             ${escapeHtml(emp?.name || 'Staff')} <span class="dash-item-sub-muted" style="font-size:11px; font-weight:400;">· ${when}</span>
           </div>
           <div class="dash-item-sub-muted" style="font-size:11.5px; margin-top:2px; overflow-wrap:anywhere;">
-            ${escapeHtml(getOffWifiReason(a.notes) || 'No reason given')}
+            ${escapeHtml(getOffSiteReason(a.notes) || 'No reason given')}
           </div>
         </div>
         <div style="display:flex; align-items:center; gap:6px;">
-          <button class="btn" onclick="window.approveOffWifiCheckIn('${a.id}')" style="background:#22c55e; color:#fff; padding:4px 10px; font-size:11px; height:26px; border-radius:6px; display:inline-flex; align-items:center; gap:4px; border:none;">
+          <button class="btn" onclick="window.approveOffSiteCheckIn('${a.id}')" style="background:#22c55e; color:#fff; padding:4px 10px; font-size:11px; height:26px; border-radius:6px; display:inline-flex; align-items:center; gap:4px; border:none;">
             <i class="ti ti-check" style="font-size:13px;"></i> Approve
           </button>
-          <button class="btn btn-outline btn-icon" onclick="window.rejectOffWifiCheckIn('${a.id}')" title="Don't approve" style="width:26px; height:26px; padding:0;">
+          <button class="btn btn-outline btn-icon" onclick="window.rejectOffSiteCheckIn('${a.id}')" title="Don't approve" style="width:26px; height:26px; padding:0;">
             <i class="ti ti-x" style="font-size:12px;"></i>
           </button>
         </div>

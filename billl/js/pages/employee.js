@@ -1,5 +1,5 @@
 // billl/js/pages/employee.js
-// Role & PIN system — Owner (kalai123) / Employee (emp123)
+// Role & PIN system — 4-digit PINs: Owner 1610 · Employee 1234 (shared, then pick your name)
 
 import { state } from '../state.js';
 import { 
@@ -14,8 +14,7 @@ import {
   saveAttendance
 } from '../db.js';
 import { showToast, showModal, closeModal } from '../ui.js';
-import { handleWifiCheckIn } from '../wifi.js';
-const PINS = { owner: 'kalai1610', employee: 'emp123' };
+import { handleLocationCheckIn } from '../location.js';
 
 // Forms an employee can open from their page; the owner picks which ones in the employee's profile
 export const EMPLOYEE_FORMS = [
@@ -33,209 +32,520 @@ export function getEmployeeFormKeys(emp) {
 }
 
 // ─────────────────────────────────────────────
-//  ROLE SELECTOR OVERLAY (shown on every load)
+//  SIGN-IN SCREEN (shown on every load)
+//  Step 1: Owner or Employee · Step 2: 4-digit PIN keypad
+//  Employee PIN is shared by the team, so step 3 asks which employee is signing in
+//  (their entries are tagged with that name). An employee's own 4-digit password also works.
+//  Fingerprint: after a PIN sign-in the app offers to save the person's fingerprint on this phone;
+//  from then on either the fingerprint or the PIN opens the app.
 // ─────────────────────────────────────────────
 
-export function renderRoleSelector() {
+const OWNER_PIN = '1610';
+const EMPLOYEE_PIN = '1234';
+
+const LOGIN_ROLES = {
+  owner:    { icon: 'ti-crown',       title: 'Owner',    sub: 'Full access — all features',            pinLabel: 'Enter owner PIN' },
+  employee: { icon: 'ti-user-circle', title: 'Employee', sub: 'Add customers &amp; classes, see your day', pinLabel: 'Enter employee PIN' }
+};
+
+let _login = freshLogin(null, false);
+function freshLogin(role, canClose) {
+  return { role, step: role ? 'pin' : 'role', pin: '', busy: false, err: '', tries: 0, employees: [], canClose };
+}
+
+// ── Fingerprint unlock ──
+// Uses the phone's own fingerprint / face lock through WebAuthn (needs https or localhost).
+// The fingerprint never leaves the phone: we keep only a credential id per person in this browser.
+// NOTE: checked in the browser only (no server check yet), so it is a convenience lock like the PIN.
+const BIO_KEY = 'km-bio';
+const BIO_SKIP_DAYS = 7;
+let _bioReady = false;
+(async () => {
+  try {
+    _bioReady = !!(window.isSecureContext && window.PublicKeyCredential &&
+      await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable());
+  } catch (e) { _bioReady = false; }
+  if (_bioReady && document.getElementById('kl-card') && (_login.step === 'role' || _login.step === 'pin')) paintLogin();
+})();
+
+function bioList() { try { return JSON.parse(localStorage.getItem(BIO_KEY)) || []; } catch (e) { return []; } }
+function bioSave(list) { localStorage.setItem(BIO_KEY, JSON.stringify(list)); }
+function bioKey(role, emp) { return role === 'owner' ? 'owner' : 'emp:' + (emp ? emp.id : ''); }
+function bioFind(key) { return bioList().find(b => b.key === key); }
+function bioRemove(key) { bioSave(bioList().filter(b => b.key !== key)); }
+const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const rndBytes = n => crypto.getRandomValues(new Uint8Array(n));
+
+function bioShouldOffer(role, emp) {
+  if (!_bioReady || (role === 'employee' && !emp)) return false;
+  const key = bioKey(role, emp);
+  if (bioFind(key)) return false;
+  const skipped = +localStorage.getItem('km-bio-skip:' + key) || 0;
+  return Date.now() - skipped > BIO_SKIP_DAYS * 864e5;
+}
+
+async function bioEnroll(role, emp) {
+  const name = role === 'owner' ? 'Kalai' : (emp && emp.name) || 'Employee';
+  const cred = await navigator.credentials.create({ publicKey: {
+    challenge: rndBytes(32),
+    rp: { name: 'Kalai Makeover' },
+    user: { id: rndBytes(16), name: bioKey(role, emp), displayName: role === 'owner' ? 'Kalai (Owner)' : name },
+    pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+    authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'discouraged' },
+    attestation: 'none',
+    timeout: 60000
+  } });
+  const key = bioKey(role, emp);
+  bioSave(bioList().filter(b => b.key !== key).concat({ key, role, empId: emp ? emp.id : null, name, credId: b64u(cred.rawId), added: Date.now() }));
+}
+
+async function bioVerify(entry) {
+  await navigator.credentials.get({ publicKey: {
+    challenge: rndBytes(32),
+    allowCredentials: [{ type: 'public-key', id: unb64u(entry.credId), transports: ['internal'] }],
+    userVerification: 'required',
+    timeout: 60000
+  } });
+}
+
+// ── Fingerprint setup from inside the app (sidebar "Fingerprint" / employee header button) ──
+// States: unavailable · off (steps + Turn on) · on (Remove) · done (just turned on)
+let _bioSetup = null;
+function bioSetupWho() {
+  if (state.userRole === 'owner') return { role: 'owner', emp: null, name: 'Kalai' };
+  if (state.userRole === 'employee') {
+    const emp = (window._cachedEmployees || []).find(e => e.id === window._selectedPortalEmployeeId) || null;
+    return { role: 'employee', emp, name: emp ? emp.name : null };
+  }
+  return null;
+}
+
+export function openFingerprintSetup() {
+  const who = bioSetupWho();
+  if (!who) return;
+  _bioSetup = { who, busy: false, err: '', done: false };
+  document.getElementById('kl-bio-modal')?.remove();
+  document.body.insertAdjacentHTML('beforeend', `<div id="kl-bio-modal" class="kl-modal" role="dialog" aria-modal="true" aria-labelledby="kl-bio-h">
+    <div class="kl-modal-card"><button class="kl-close" data-kl-bm-close aria-label="Close"><i class="ti ti-x"></i></button><div id="kl-bm-body"></div></div></div>`);
+  paintBioSetup();
+}
+window.openFingerprintSetup = openFingerprintSetup;
+
+function paintBioSetup() {
+  const body = document.getElementById('kl-bm-body');
+  if (!body || !_bioSetup) return;
+  const { who, busy, err, done } = _bioSetup;
+  const key = bioKey(who.role, who.emp);
+  const entry = bioFind(key);
+  const icon = (cls = '') => `<span class="kl-bio-icon ${cls}" aria-hidden="true"><i class="ti ${cls ? 'ti-check' : 'ti-fingerprint'}"></i></span>`;
+  const errHtml = err ? `<div class="kl-err" role="alert">${escLogin(err)}</div>` : '';
+  let html;
+  if (!_bioReady) {
+    html = `${icon()}<h2 class="kl-h" id="kl-bio-h">Fingerprint isn’t available here</h2>
+      <p class="kl-lead">Open the app on a phone that has fingerprint or face lock turned on in its settings. The app must open with <b>https://</b>.</p>
+      <button class="kl-btn kl-btn-primary" data-kl-bm-close>OK</button>`;
+  } else if (who.role === 'employee' && !who.emp) {
+    html = `${icon()}<h2 class="kl-h" id="kl-bio-h">Select your name first</h2>
+      <p class="kl-lead">Sign out, sign in with the employee PIN and pick your name. Then set up fingerprint here.</p>
+      <button class="kl-btn kl-btn-primary" data-kl-bm-close>OK</button>`;
+  } else if (done) {
+    html = `${icon('is-ok')}<h2 class="kl-h" id="kl-bio-h">Fingerprint is on</h2>
+      <p class="kl-lead">Next time, tap <b>${escLogin(who.name)}</b> on the sign-in screen and touch the sensor. Your PIN still works too.</p>
+      <button class="kl-btn kl-btn-primary" data-kl-bm-close>Done</button>`;
+  } else if (entry) {
+    html = `${icon('is-ok')}<h2 class="kl-h" id="kl-bio-h">Fingerprint is on</h2>
+      <p class="kl-lead">${escLogin(who.name)} can unlock with fingerprint on this phone. Set up on ${new Date(entry.added).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}.</p>
+      <button class="kl-btn kl-btn-primary" data-kl-bm-close>Done</button>
+      <button class="kl-btn kl-btn-ghost kl-btn-danger" data-kl-bm-remove>Remove from this phone</button>`;
+  } else {
+    html = `${icon()}<h2 class="kl-h" id="kl-bio-h">Set up fingerprint</h2>
+      <p class="kl-lead">Unlock the app with your fingerprint instead of the PIN, on this phone.</p>
+      <ol class="kl-steps">
+        <li><span>1</span><p>Tap <b>Turn on fingerprint</b></p></li>
+        <li><span>2</span><p>Touch the sensor when your phone asks</p></li>
+        <li><span>3</span><p>Next time, tap <b>${escLogin(who.name)}</b> on the sign-in screen</p></li>
+      </ol>
+      ${who.role === 'owner' ? `<p class="kl-note">Only if your fingerprint is the only one saved on this phone.</p>` : ''}
+      ${errHtml}
+      <button class="kl-btn kl-btn-primary" data-kl-bm-on ${busy ? 'disabled' : ''}><i class="ti ti-fingerprint"></i> ${busy ? 'Waiting for your finger…' : 'Turn on fingerprint'}</button>
+      <button class="kl-btn kl-btn-ghost" data-kl-bm-close>Not now</button>`;
+  }
+  body.innerHTML = html;
+}
+
+function closeBioSetup() {
+  const m = document.getElementById('kl-bio-modal');
+  if (!m) return;
+  m.classList.add('is-leaving');
+  setTimeout(() => m.remove(), 250);
+  _bioSetup = null;
+}
+
+document.addEventListener('click', async (e) => {
+  if (!e.target.closest || !e.target.closest('#kl-bio-modal') || !_bioSetup) return;
+  if (e.target.id === 'kl-bio-modal' || e.target.closest('[data-kl-bm-close]')) { if (!_bioSetup.busy) closeBioSetup(); return; }
+  if (e.target.closest('[data-kl-bm-remove]')) {
+    const { who } = _bioSetup;
+    if (!window.confirm(`Remove fingerprint unlock for ${who.name} on this phone? The PIN still works.`)) return;
+    bioRemove(bioKey(who.role, who.emp));
+    closeBioSetup();
+    showToast('Fingerprint removed from this phone', 'success');
+    return;
+  }
+  if (e.target.closest('[data-kl-bm-on]') && !_bioSetup.busy) {
+    _bioSetup.busy = true; _bioSetup.err = ''; paintBioSetup();
+    try {
+      await bioEnroll(_bioSetup.who.role, _bioSetup.who.emp);
+      _bioSetup.done = true;
+    } catch (err) {
+      console.error(err);
+      _bioSetup.err = bioErrorText(err, 'Couldn’t turn on fingerprint. Try again.');
+    }
+    if (_bioSetup) { _bioSetup.busy = false; paintBioSetup(); }
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.getElementById('kl-bio-modal') && _bioSetup && !_bioSetup.busy) closeBioSetup();
+});
+
+function escLogin(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/* lotus kolam: two rings of pointed petals, a scalloped band and a dotted outer ring */
+function loginMandala() {
+  let s = '', dots = '', scallop = '';
+  const big = 'M200 152 C 226 120 230 78 200 30 C 170 78 174 120 200 152 Z';
+  const mid = 'M200 152 C 214 132 216 104 200 78 C 184 104 186 132 200 152 Z';
+  const small = 'M200 160 C 210 146 211 128 200 112 C 189 128 190 146 200 160 Z';
+  const pt = (r, deg) => { const a = deg * Math.PI / 180; return (200 + r * Math.sin(a)).toFixed(1) + ' ' + (200 - r * Math.cos(a)).toFixed(1); };
+  for (let i = 0; i < 12; i++) s += `<path d="${big}" transform="rotate(${i * 30} 200 200)"/><path d="${mid}" transform="rotate(${i * 30} 200 200)"/>`;
+  for (let i = 0; i < 12; i++) s += `<path d="${small}" transform="rotate(${i * 30 + 15} 200 200)"/>`;
+  for (let i = 0; i < 36; i++) scallop += (i ? ' Q ' : 'M ' + pt(172, 0) + ' Q ') + pt(184, i * 10 + 5) + ' ' + pt(172, (i + 1) * 10);
+  for (let i = 0; i < 36; i++) { const [x, y] = pt(194, i * 10 + 5).split(' '); dots += `<circle cx="${x}" cy="${y}" r="2.2"/>`; }
+  for (let i = 0; i < 12; i++) { const [x, y] = pt(150, i * 30 + 15).split(' '); dots += `<circle cx="${x}" cy="${y}" r="3"/>`; }
+  return `<svg class="kl-mandala" viewBox="0 0 400 400" aria-hidden="true" focusable="false">
+    <g fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round">${s}
+      <circle cx="200" cy="200" r="30"/><circle cx="200" cy="200" r="44"/><circle cx="200" cy="200" r="166"/><path d="${scallop}"/></g>
+    <g fill="currentColor">${dots}<circle class="kl-mandala-core" cx="200" cy="200" r="9"/></g></svg>`;
+}
+
+// opts.role preselects a role (skips step 1); opts.canClose shows a close button (switching from inside the app)
+export function renderRoleSelector(opts = {}) {
+  _login = freshLogin(opts.role || null, !!opts.canClose);
   return `
-  <div id="role-selector-overlay" class="role-selector-overlay">
-    <div class="role-selector-card" id="role-selector-card">
-
-      <!-- STEP 1: Choose role -->
-      <div id="rsc-step-role">
-        <div class="role-selector-logo">
-          <div class="rsl-emoji">✨</div>
-          <h1 class="rsl-title">Kalai Makeover</h1>
-          <p class="rsl-sub">AI Business Assistant</p>
-        </div>
-        <div class="role-selector-title">Welcome! Who are you?</div>
-        <p class="role-selector-sub">Select your role to continue</p>
-        <div class="role-options">
-          <button class="role-option role-owner" onclick="window._rscShowPin('owner')" id="select-owner-btn">
-            <div class="role-option-icon"><i class="ti ti-crown"></i></div>
-            <div class="role-option-text">
-              <div class="role-option-label">Owner</div>
-              <div class="role-option-sub">Full access — all features</div>
-            </div>
-            <i class="ti ti-chevron-right role-option-arrow"></i>
-          </button>
-          <button class="role-option role-employee" onclick="window._rscShowPin('employee')" id="select-employee-btn">
-            <div class="role-option-icon"><i class="ti ti-user-circle"></i></div>
-            <div class="role-option-text">
-              <div class="role-option-label">Employee</div>
-              <div class="role-option-sub">Add customers &amp; classes only</div>
-            </div>
-            <i class="ti ti-chevron-right role-option-arrow"></i>
-          </button>
-        </div>
+  <div id="role-selector-overlay" class="km-login" role="dialog" aria-modal="true" aria-label="Sign in to Kalai Makeover">
+    <div class="kl-art">
+      ${loginMandala()}
+      <div class="kl-art-inner">
+        <span class="kl-mark" aria-hidden="true">K</span>
+        <h1 class="kl-brand">Kalai Makeover</h1>
+        <p class="kl-tag">Bridal Studio · Beauty Parlour · Academy</p>
       </div>
-
-      <!-- STEP 2: Enter PIN (hidden by default) -->
-      <div id="rsc-step-pin" style="display:none">
-        <button class="pin-back-btn" onclick="window._rscBackToRole()" id="pin-back-btn">
-          <i class="ti ti-arrow-left"></i> Back
-        </button>
-        <div class="pin-role-badge" id="pin-role-badge"></div>
-        <div class="pin-title" id="pin-title">Enter your PIN</div>
-        <div class="pin-sub" id="pin-sub">Enter the PIN to access this mode</div>
-
-        <div class="pin-input-wrap">
-          <i class="ti ti-lock pin-input-icon"></i>
-          <input
-            type="password"
-            id="pin-input-field"
-            class="pin-input-field"
-            placeholder="Enter PIN"
-            maxlength="20"
-            autocomplete="off"
-            onkeydown="window._rscPinKeydown(event)"
-            oninput="window._rscClearError()"
-          >
-          <button class="pin-toggle-btn" onclick="window._rscTogglePinVis(this)" title="Show/hide PIN">
-            <i class="ti ti-eye-off"></i>
-          </button>
-        </div>
-
-        <div class="pin-error-msg" id="pin-error-msg" style="display:none">
-          <i class="ti ti-alert-circle"></i> Incorrect PIN. Please try again.
-        </div>
-
-        <button class="pin-submit-btn" onclick="window._rscSubmitPin()" id="pin-submit-btn">
-          <i class="ti ti-lock-open"></i> Unlock
-        </button>
-      </div>
-
+    </div>
+    <div class="kl-panel">
+      ${_login.canClose ? `<button class="kl-close" data-kl-close aria-label="Close"><i class="ti ti-x"></i></button>` : ''}
+      <div class="kl-card" id="kl-card">${loginStepHtml()}</div>
     </div>
   </div>`;
 }
 
-// ─────────────────────────────────────────────
-//  ROLE SELECTOR LOGIC
-// ─────────────────────────────────────────────
-
-let _pendingRole = null;
-
-window._rscShowPin = function(role) {
-  _pendingRole = role;
-  const stepRole = document.getElementById('rsc-step-role');
-  const stepPin  = document.getElementById('rsc-step-pin');
-  const badge    = document.getElementById('pin-role-badge');
-  const title    = document.getElementById('pin-title');
-  const sub      = document.getElementById('pin-sub');
-  const inp      = document.getElementById('pin-input-field');
-
-  if (role === 'owner') {
-    badge.innerHTML = '<i class="ti ti-crown"></i> Owner';
-    badge.className = 'pin-role-badge pin-badge-owner';
-    title.textContent = 'Enter Owner PIN';
-    sub.textContent = 'Enter the PIN to access Owner Mode';
-    if (inp) inp.placeholder = 'Enter PIN';
-  } else {
-    badge.innerHTML = '<i class="ti ti-user-circle"></i> Employee';
-    badge.className = 'pin-role-badge pin-badge-employee';
-    title.textContent = 'Enter Employee Password';
-    sub.textContent = 'Enter your unique password to access your dashboard';
-    if (inp) inp.placeholder = 'Enter Password';
-  }
-
-  // Slide transition
-  stepRole.style.animation = 'slideOutLeft 0.25s ease forwards';
-  setTimeout(() => {
-    stepRole.style.display = 'none';
-    stepPin.style.display  = 'block';
-    stepPin.style.animation = 'slideInRight 0.25s ease forwards';
-    const inp = document.getElementById('pin-input-field');
-    if (inp) { inp.value = ''; inp.focus(); }
-    const err = document.getElementById('pin-error-msg');
-    if (err) err.style.display = 'none';
-  }, 230);
-};
-
-window._rscBackToRole = function() {
-  _pendingRole = null;
-  const stepRole = document.getElementById('rsc-step-role');
-  const stepPin  = document.getElementById('rsc-step-pin');
-  stepPin.style.animation = 'slideOutRight 0.25s ease forwards';
-  setTimeout(() => {
-    stepPin.style.display  = 'none';
-    stepRole.style.display = 'block';
-    stepRole.style.animation = 'slideInLeft 0.25s ease forwards';
-  }, 230);
-};
-
-window._rscPinKeydown = function(e) {
-  if (e.key === 'Enter') window._rscSubmitPin();
-};
-
-window._rscClearError = function() {
-  const err = document.getElementById('pin-error-msg');
-  if (err) err.style.display = 'none';
-  const inp = document.getElementById('pin-input-field');
-  if (inp) inp.classList.remove('pin-input-error');
-};
-
-window._rscTogglePinVis = function(btn) {
-  const inp = document.getElementById('pin-input-field');
-  if (!inp) return;
-  const isPass = inp.type === 'password';
-  inp.type = isPass ? 'text' : 'password';
-  btn.querySelector('i').className = isPass ? 'ti ti-eye' : 'ti ti-eye-off';
-};
-
-window._rscSubmitPin = async function() {
-  const inp = document.getElementById('pin-input-field');
-  if (!inp || !_pendingRole) return;
-  const val = inp.value.trim();
-
-  if (_pendingRole === 'owner') {
-    if (val === PINS.owner) {
-      const overlay = document.getElementById('role-selector-overlay');
-      if (overlay) {
-        overlay.style.animation = 'roleFadeOut 0.35s ease forwards';
-        setTimeout(() => overlay.remove(), 340);
-      }
-      enterRole('owner');
-    } else {
-      showPinError(inp);
-    }
-  } else {
-    // Employee mode — verify password dynamically
-    try {
-      const employees = await fetchEmployees();
-      const match = employees.find(e => e.password && e.password.trim().toLowerCase() === val.toLowerCase());
-      if (match) {
-        window._selectedPortalEmployeeId = match.id;
-        const overlay = document.getElementById('role-selector-overlay');
-        if (overlay) {
-          overlay.style.animation = 'roleFadeOut 0.35s ease forwards';
-          setTimeout(() => overlay.remove(), 340);
-        }
-        enterRole('employee', match.name);
-      } else {
-        showPinError(inp, 'Incorrect employee password. Please try again.');
-      }
-    } catch (err) {
-      console.error(err);
-      showPinError(inp, 'Failed to connect. Please try again.');
-    }
-  }
-};
-
-function showPinError(inp, customMsg) {
-  inp.classList.add('pin-input-error');
-  const err = document.getElementById('pin-error-msg');
-  if (err) {
-    err.style.display = 'flex';
-    err.innerHTML = `<i class="ti ti-alert-circle"></i> ${customMsg || 'Incorrect PIN. Please try again.'}`;
-  }
-  const card = document.getElementById('role-selector-card');
-  if (card) { 
-    card.classList.add('shake'); 
-    setTimeout(() => card.classList.remove('shake'), 500); 
-  }
-  inp.value = '';
-  inp.focus();
+function loginStepHtml() {
+  if (_login.step === 'who') return loginWhoHtml();
+  if (_login.step === 'pin') return loginPinHtml();
+  if (_login.step === 'offer') return loginOfferHtml();
+  const quick = _bioReady ? bioList() : [];
+  return `<div class="kl-step" tabindex="-1">
+    <h2 class="kl-h kl-center">Welcome</h2>
+    <p class="kl-lead kl-center">Sign in to continue</p>
+    ${quick.length ? `<div class="kl-quick">
+      ${quick.map(b => `<div class="kl-quick-row">
+        <button class="kl-person" data-kl-bio="${escLogin(b.key)}" ${_login.busy ? 'disabled' : ''}>
+          <span class="kl-avatar kl-avatar-bio" aria-hidden="true"><i class="ti ti-fingerprint"></i></span>
+          <span class="kl-role-text"><b>${escLogin(b.name)}</b><span>${b.role === 'owner' ? 'Owner' : 'Employee'} · Unlock with fingerprint</span></span>
+        </button>
+        <button class="kl-quick-x" data-kl-bio-del="${escLogin(b.key)}" aria-label="Remove fingerprint for ${escLogin(b.name)}" title="Remove from this phone"><i class="ti ti-x"></i></button>
+      </div>`).join('')}
+    </div>
+    ${_login.err ? `<div class="kl-err" role="alert">${escLogin(_login.err)}</div>` : ''}
+    <div class="kl-divider"><span>or sign in with PIN</span></div>` : ''}
+    <div class="kl-roles">
+      ${['owner', 'employee'].map(k => {
+        const r = LOGIN_ROLES[k];
+        return `<button class="kl-role kl-role-${k}" data-kl-role="${k}" id="select-${k}-btn">
+          <span class="kl-role-icon" aria-hidden="true"><i class="ti ${r.icon}"></i></span>
+          <span class="kl-role-text"><b>${r.title}</b><span>${r.sub}</span></span>
+          <i class="ti ti-chevron-right kl-role-arrow" aria-hidden="true"></i>
+        </button>`;
+      }).join('')}
+    </div>
+  </div>`;
 }
+
+function loginDotsHtml() {
+  return [0, 1, 2, 3].map(i => `<span class="kl-dot ${i < _login.pin.length ? 'is-filled' : ''}"></span>`).join('');
+}
+
+function loginPinHtml() {
+  const r = LOGIN_ROLES[_login.role];
+  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
+  return `<div class="kl-step" tabindex="-1">
+    ${_login.canClose ? '' : `<button class="kl-back" data-kl-back><i class="ti ti-arrow-left"></i> Back</button>`}
+    <div class="kl-sel">
+      <span class="kl-role-icon kl-role-icon-lg kl-role-${_login.role}" aria-hidden="true"><i class="ti ${r.icon}"></i></span>
+      <div><div class="kl-sel-name">${r.title}</div><div class="kl-sel-sub">${r.sub}</div></div>
+    </div>
+    <div class="kl-pin-label" id="kl-pin-label">${r.pinLabel}</div>
+    <div class="kl-dots" id="kl-dots" role="status" aria-labelledby="kl-pin-label">${loginDotsHtml()}</div>
+    <div class="kl-err" id="kl-err" role="alert">${escLogin(_login.err)}</div>
+    <div class="kl-keypad">
+      ${keys.map(k => `<button class="kl-key" data-kl-key="${k}">${k}</button>`).join('')}
+      <button class="kl-key is-ghost" data-kl-key="clear">Clear</button>
+      <button class="kl-key" data-kl-key="0">0</button>
+      <button class="kl-key is-ghost" data-kl-key="back" aria-label="Delete last digit"><i class="ti ti-backspace"></i></button>
+    </div>
+    ${_login.role === 'owner' && _bioReady && bioFind('owner')
+      ? `<button class="kl-btn kl-btn-ghost kl-bio-alt" data-kl-bio="owner"><i class="ti ti-fingerprint"></i> Use fingerprint</button>` : ''}
+  </div>`;
+}
+
+/* after a PIN sign-in: offer to save this person's fingerprint on this phone */
+function loginOfferHtml() {
+  const p = _login.pending || {};
+  return `<div class="kl-step kl-offer" tabindex="-1">
+    <span class="kl-bio-icon" aria-hidden="true"><i class="ti ti-fingerprint"></i></span>
+    <h2 class="kl-h kl-center">Use fingerprint next time?</h2>
+    <p class="kl-lead kl-center">Unlock with your fingerprint on this phone. Your PIN keeps working too.</p>
+    ${p.role === 'owner' ? `<p class="kl-note">Turn this on only if your fingerprint is the only one saved on this phone.</p>` : ''}
+    ${_login.err ? `<div class="kl-err" role="alert">${escLogin(_login.err)}</div>` : ''}
+    <button class="kl-btn kl-btn-primary" data-kl-bio-on ${_login.busy ? 'disabled' : ''}><i class="ti ti-fingerprint"></i> Turn on fingerprint</button>
+    <button class="kl-btn kl-btn-ghost" data-kl-bio-skip ${_login.busy ? 'disabled' : ''}>Not now</button>
+  </div>`;
+}
+
+function loginWhoHtml() {
+  return `<div class="kl-step" tabindex="-1">
+    <button class="kl-back" data-kl-back><i class="ti ti-arrow-left"></i> Back</button>
+    <h2 class="kl-h">Select your name</h2>
+    <p class="kl-lead">Your entries are saved under this name</p>
+    <div class="kl-people">
+      ${_login.employees.map(e => `<button class="kl-person" data-kl-emp="${escLogin(e.id)}">
+        <span class="kl-avatar" aria-hidden="true">${escLogin((e.name || '?').trim().charAt(0).toUpperCase())}</span>
+        <span class="kl-role-text"><b>${escLogin(e.name)}</b><span>${escLogin(e.role || 'Team member')}</span></span>
+        <i class="ti ti-chevron-right kl-role-arrow" aria-hidden="true"></i>
+      </button>`).join('')}
+    </div>
+  </div>`;
+}
+
+function paintLogin() {
+  const card = document.getElementById('kl-card');
+  if (!card) return;
+  card.innerHTML = loginStepHtml();
+  const step = card.querySelector('.kl-step');
+  if (step) try { step.focus({ preventScroll: true }); } catch (e) {}
+}
+
+function paintLoginPin() {
+  const dots = document.getElementById('kl-dots');
+  const err = document.getElementById('kl-err');
+  if (dots) { dots.innerHTML = loginDotsHtml(); dots.setAttribute('aria-label', `${_login.pin.length} of 4 digits entered`); }
+  if (err) err.textContent = _login.err;
+}
+
+function loginPress(k) {
+  if (_login.busy || _login.step !== 'pin') return;
+  if (k === 'clear') _login.pin = '';
+  else if (k === 'back') _login.pin = _login.pin.slice(0, -1);
+  else if (/^\d$/.test(k) && _login.pin.length < 4) _login.pin += k;
+  _login.err = '';
+  paintLoginPin();
+  if (_login.pin.length === 4) { _login.busy = true; setTimeout(loginVerify, 140); }
+}
+
+function isActiveEmployee(e) {
+  return !/inactive|resign|terminat|left|relieved/i.test(e.status || '');
+}
+
+async function loginVerify() {
+  const pin = _login.pin;
+  if (_login.role === 'owner') {
+    if (pin === OWNER_PIN) return loginSuccess('owner');
+    return loginFail('That PIN didn’t match. Try again.');
+  }
+  let employees;
+  try {
+    employees = await fetchEmployees();
+  } catch (err) {
+    console.error(err);
+    return loginFail('Couldn’t connect. Check the internet and try again.');
+  }
+  window._cachedEmployees = employees;
+  const own = employees.find(e => e.password && String(e.password).trim() === pin);
+  if (own) return loginSuccess('employee', own);
+  if (pin !== EMPLOYEE_PIN) return loginFail('That PIN didn’t match. Try again.');
+  const team = employees.filter(isActiveEmployee);
+  if (team.length === 0) return loginSuccess('employee', null);
+  if (team.length === 1) return loginSuccess('employee', team[0]);
+  _login.employees = team;
+  _login.step = 'who';
+  _login.busy = false;
+  paintLogin();
+}
+
+function loginFail(msg) {
+  _login.tries++;
+  const dots = document.getElementById('kl-dots');
+  if (dots) { dots.classList.remove('is-shake'); void dots.offsetWidth; dots.classList.add('is-shake'); }
+  setTimeout(() => {
+    _login.pin = '';
+    _login.busy = false;
+    _login.err = _login.tries >= 3 && _login.role === 'employee' ? 'Forgot the PIN? Ask Kalai.' : msg;
+    paintLoginPin();
+  }, 420);
+}
+
+// PIN accepted: offer fingerprint first (once per person per phone, again 7 days after "Not now"), then go in
+function loginSuccess(role, emp) {
+  const dots = document.getElementById('kl-dots');
+  if (dots) dots.classList.add('is-ok');
+  if (bioShouldOffer(role, emp)) {
+    setTimeout(() => {
+      _login.pending = { role, emp };
+      _login.step = 'offer';
+      _login.busy = false;
+      _login.err = '';
+      paintLogin();
+    }, dots ? 240 : 0);
+    return;
+  }
+  loginFinish(role, emp, dots ? 180 : 0);
+}
+
+function loginFinish(role, emp, delay = 0) {
+  window._selectedPortalEmployeeId = role === 'employee' && emp ? emp.id : null;
+  const overlay = document.getElementById('role-selector-overlay');
+  setTimeout(() => {
+    if (overlay) {
+      overlay.classList.add('is-leaving');
+      setTimeout(() => overlay.remove(), 300);
+    }
+    enterRole(role, emp ? emp.name : null);
+  }, delay);
+}
+
+function bioErrorText(err, fallback) {
+  return err && err.name === 'NotAllowedError' ? 'Fingerprint was cancelled or didn’t match.' : fallback;
+}
+
+async function bioTurnOn() {
+  const p = _login.pending;
+  if (!p || _login.busy) return;
+  _login.busy = true; _login.err = ''; paintLogin();
+  try {
+    await bioEnroll(p.role, p.emp);
+    loginFinish(p.role, p.emp);
+    setTimeout(() => showToast('Fingerprint turned on for this phone', 'success'), 900);
+  } catch (err) {
+    console.error(err);
+    _login.busy = false;
+    _login.err = bioErrorText(err, 'Couldn’t turn on fingerprint. You can try again next time.');
+    paintLogin();
+  }
+}
+
+function bioSkip() {
+  const p = _login.pending;
+  if (!p) return;
+  try { localStorage.setItem('km-bio-skip:' + bioKey(p.role, p.emp), String(Date.now())); } catch (e) {}
+  loginFinish(p.role, p.emp);
+}
+
+async function bioUnlock(key) {
+  const entry = bioFind(key);
+  if (!entry || _login.busy) return;
+  _login.busy = true; _login.err = ''; paintLogin();
+  try {
+    await bioVerify(entry);
+  } catch (err) {
+    console.error(err);
+    _login.busy = false;
+    _login.err = bioErrorText(err, 'Fingerprint didn’t work.') + ' Try again or use your PIN.';
+    paintLogin();
+    return;
+  }
+  if (entry.role === 'owner') return loginFinish('owner', null);
+  try {
+    const employees = await fetchEmployees();
+    window._cachedEmployees = employees;
+    const emp = employees.find(e => String(e.id) === String(entry.empId));
+    if (!emp || !isActiveEmployee(emp)) {
+      bioRemove(key);
+      _login = freshLogin(_login.step === 'pin' ? 'employee' : null, _login.canClose);
+      _login.err = `${entry.name} can’t sign in any more. Ask Kalai.`;
+      paintLogin();
+      return;
+    }
+    loginFinish('employee', emp);
+  } catch (err) {
+    console.error(err);
+    _login.busy = false;
+    _login.err = 'Couldn’t connect. Check the internet and try again.';
+    paintLogin();
+  }
+}
+
+function bioDelete(key) {
+  const entry = bioFind(key);
+  if (!entry) return;
+  if (!window.confirm(`Remove fingerprint unlock for ${entry.name} on this phone? The PIN still works.`)) return;
+  bioRemove(key);
+  _login.err = '';
+  paintLogin();
+}
+
+function closeLogin() {
+  const overlay = document.getElementById('role-selector-overlay');
+  if (!overlay) return;
+  overlay.classList.add('is-leaving');
+  setTimeout(() => overlay.remove(), 300);
+}
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest || !e.target.closest('#role-selector-overlay')) return;
+  let t;
+  if ((t = e.target.closest('[data-kl-role]'))) { _login = freshLogin(t.getAttribute('data-kl-role'), _login.canClose); paintLogin(); return; }
+  if (e.target.closest('[data-kl-back]')) {
+    _login = _login.step === 'who' ? freshLogin('employee', _login.canClose) : freshLogin(null, _login.canClose);
+    paintLogin(); return;
+  }
+  if (e.target.closest('[data-kl-close]')) { if (_login.step === 'offer') bioSkip(); else closeLogin(); return; }
+  if (e.target.closest('[data-kl-bio-on]')) { bioTurnOn(); return; }
+  if (e.target.closest('[data-kl-bio-skip]')) { bioSkip(); return; }
+  if ((t = e.target.closest('[data-kl-bio-del]'))) { bioDelete(t.getAttribute('data-kl-bio-del')); return; }
+  if ((t = e.target.closest('[data-kl-bio]'))) { bioUnlock(t.getAttribute('data-kl-bio')); return; }
+  if ((t = e.target.closest('[data-kl-emp]'))) {
+    const emp = _login.employees.find(x => String(x.id) === t.getAttribute('data-kl-emp'));
+    if (emp) loginSuccess('employee', emp);
+    return;
+  }
+  if ((t = e.target.closest('[data-kl-key]'))) loginPress(t.getAttribute('data-kl-key'));
+});
+
+document.addEventListener('keydown', (e) => {
+  if (!document.getElementById('role-selector-overlay')) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === 'Escape') {
+    if (_login.step === 'offer') { if (!_login.busy) bioSkip(); }
+    else if (_login.canClose) closeLogin();
+    else if (_login.step !== 'role') { _login = _login.step === 'who' ? freshLogin('employee', false) : freshLogin(null, false); paintLogin(); }
+    return;
+  }
+  if (_login.step !== 'pin') return;
+  if (/^\d$/.test(e.key)) { e.preventDefault(); loginPress(e.key); }
+  else if (e.key === 'Backspace') { e.preventDefault(); loginPress('back'); }
+});
 
 // ─────────────────────────────────────────────
 //  ENTER ROLE (after correct PIN)
@@ -269,136 +579,16 @@ export function applyRoleLayout(role) {
 }
 
 // ─────────────────────────────────────────────
-//  IN-APP SWITCH MODAL (PIN re-verification)
+//  IN-APP SWITCH (same sign-in screen, opened at the PIN step with a close button)
 // ─────────────────────────────────────────────
 
 export function openSwitchModal(toRole) {
-  // Remove any existing switch modal
-  const existing = document.getElementById('switch-role-modal');
+  const existing = document.getElementById('role-selector-overlay');
   if (existing) existing.remove();
-
-  const label = toRole === 'owner' ? 'Owner' : 'Employee';
-  const icon  = toRole === 'owner' ? 'ti-crown' : 'ti-user-circle';
-  const color = toRole === 'owner' ? '#f5c842' : '#818cf8';
-  const inputPlaceholder = toRole === 'owner' ? 'Enter PIN' : 'Enter Password';
-  const subText = toRole === 'owner' ? 'Enter the Owner PIN to continue' : 'Enter your unique Employee Password to continue';
-
-  const html = `
-  <div id="switch-role-modal" class="switch-modal-overlay" onclick="window._closeSwitchModal(event)">
-    <div class="switch-modal-card" id="switch-modal-card">
-      <button class="switch-modal-close" onclick="window.closeSwitchModal()">
-        <i class="ti ti-x"></i>
-      </button>
-      <div class="switch-modal-icon" style="background:${color}22;color:${color}">
-        <i class="ti ${icon}"></i>
-      </div>
-      <div class="switch-modal-title">Switch to ${label}</div>
-      <div class="switch-modal-sub">${subText}</div>
-
-      <div class="pin-input-wrap" style="margin-top:20px">
-        <i class="ti ti-lock pin-input-icon"></i>
-        <input
-          type="password"
-          id="switch-pin-input"
-          class="pin-input-field"
-          placeholder="${inputPlaceholder}"
-          maxlength="20"
-          autocomplete="off"
-          onkeydown="if(event.key==='Enter') window._submitSwitchPin('${toRole}')"
-          oninput="document.getElementById('switch-pin-error').style.display='none'; this.classList.remove('pin-input-error')"
-        >
-        <button class="pin-toggle-btn" onclick="window._toggleSwitchPinVis(this)">
-          <i class="ti ti-eye-off"></i>
-        </button>
-      </div>
-
-      <div class="pin-error-msg" id="switch-pin-error" style="display:none;margin-top:10px">
-        <i class="ti ti-alert-circle"></i> Incorrect PIN. Try again.
-      </div>
-
-      <div style="display:flex;gap:10px;margin-top:20px">
-        <button class="switch-cancel-btn" onclick="window.closeSwitchModal()">Cancel</button>
-        <button class="switch-confirm-btn" style="border-color:${color};color:${color}" onclick="window._submitSwitchPin('${toRole}')">
-          <i class="ti ti-lock-open"></i> Switch
-        </button>
-      </div>
-    </div>
-  </div>`;
-
-  document.body.insertAdjacentHTML('beforeend', html);
-  setTimeout(() => {
-    const inp = document.getElementById('switch-pin-input');
-    if (inp) inp.focus();
-  }, 100);
+  document.body.insertAdjacentHTML('beforeend', renderRoleSelector({ role: toRole === 'owner' ? 'owner' : 'employee', canClose: true }));
 }
 
-window._closeSwitchModal = function(e) {
-  if (e.target.id === 'switch-role-modal') window.closeSwitchModal();
-};
-
-window.closeSwitchModal = function() {
-  const m = document.getElementById('switch-role-modal');
-  if (m) {
-    m.style.animation = 'roleFadeOut 0.25s ease forwards';
-    setTimeout(() => m.remove(), 250);
-  }
-};
-
-window._toggleSwitchPinVis = function(btn) {
-  const inp = document.getElementById('switch-pin-input');
-  if (!inp) return;
-  const isPass = inp.type === 'password';
-  inp.type = isPass ? 'text' : 'password';
-  btn.querySelector('i').className = isPass ? 'ti ti-eye' : 'ti ti-eye-off';
-};
-
-window._submitSwitchPin = async function(toRole) {
-  const inp = document.getElementById('switch-pin-input');
-  if (!inp) return;
-  const val = inp.value.trim();
-
-  if (toRole === 'owner') {
-    if (val === PINS.owner) {
-      window.closeSwitchModal();
-      setTimeout(() => {
-        enterRole('owner');
-        if (typeof window.showToast === 'function') window.showToast('Switched to Owner mode 👑', 'success');
-      }, 260);
-    } else {
-      showSwitchPinError(inp);
-    }
-  } else {
-    // Switch to Employee Mode
-    try {
-      const employees = await fetchEmployees();
-      const match = employees.find(e => e.password && e.password.trim().toLowerCase() === val.toLowerCase());
-      if (match) {
-        window._selectedPortalEmployeeId = match.id;
-        window.closeSwitchModal();
-        setTimeout(() => {
-          enterRole('employee', match.name);
-        }, 260);
-      } else {
-        showSwitchPinError(inp, 'Incorrect employee password. Try again.');
-      }
-    } catch(err) {
-      showSwitchPinError(inp, 'Error verifying password.');
-    }
-  }
-};
-
-function showSwitchPinError(inp, customMsg) {
-  inp.classList.add('pin-input-error');
-  const err = document.getElementById('switch-pin-error');
-  if (err) {
-    err.style.display = 'flex';
-    err.innerHTML = `<i class="ti ti-alert-circle"></i> ${customMsg || 'Incorrect PIN. Try again.'}`;
-  }
-  const card = document.getElementById('switch-modal-card');
-  if (card) { card.classList.add('shake'); setTimeout(() => card.classList.remove('shake'), 500); }
-  inp.value = '';
-  inp.focus();
-}
+window.closeSwitchModal = closeLogin;
 
 window._logoutEmployee = function() {
   window._selectedPortalEmployeeId = null;
@@ -628,6 +818,9 @@ export async function renderEmployeePage() {
         </div>
         
         <div class="emp-header-actions-wrap" style="display:flex; align-items:center; gap:6px;">
+          <button class="emp-switch-btn" onclick="window.openFingerprintSetup()" id="emp-fingerprint-btn" title="Fingerprint" aria-label="Fingerprint" style="height:30px; width:30px; padding:0; font-size:16px; display:grid; place-items:center; margin-top:0; border-radius:8px; background:rgba(245,200,66,0.12); color:#f5c842; border:0.5px solid rgba(245,200,66,0.3);">
+            <i class="ti ti-fingerprint"></i>
+          </button>
           <button class="emp-switch-btn" onclick="window.openSwitchModal('owner')" id="emp-switch-to-owner-btn" title="Switch to Owner" style="height:30px; padding:0 12px; font-size:10.5px; display:flex; align-items:center; gap:4px; margin-top:0; border-radius:8px; background:linear-gradient(135deg, #f5c842, #e8a020); color:#1a1005; border:none; font-weight:600;">
             <i class="ti ti-crown"></i> <span class="emp-btn-text">Switch to Owner</span>
           </button>
@@ -681,9 +874,9 @@ window.updateEmpPortalStatus = function() {
   }
 };
 
-// Staff can only check in through the salon WiFi check
+// Staff check in through the shop location check
 window.handleEmpCheckIn = async function(empId) {
-  return await handleWifiCheckIn(empId);
+  return await handleLocationCheckIn(empId);
 };
 
 window.handleEmpCheckOut = async function(logId) {

@@ -1,13 +1,13 @@
 -- Supabase SQL Migration Script
 -- Run this in your Supabase SQL Editor. Safe to run more than once.
---  • shop_settings: every phone uses the same shop WiFi for attendance check-in.
---    Without it the captured WiFi stays on the owner's phone only, and staff phones cannot check in.
+--  • shop_settings: every phone uses the same shop location for attendance check-in.
+--    Without it the shop location stays on the owner's phone only, and staff phones cannot check in.
 --  • bill_queue: bills staff prepare wait here for the owner to send from the owner's WhatsApp.
 --    Without it staff phones cannot send bills.
 --  • employees.allowed_forms: which forms each staff member sees, chosen in their profile.
 --    Without it staff see every form.
 
--- 1. Shared shop settings, one row per setting (the shop WiFi is stored under key 'shop_wifi')
+-- 1. Shared shop settings, one row per setting (the shop location is stored under key 'shop_location')
 CREATE TABLE IF NOT EXISTS shop_settings (
   key TEXT PRIMARY KEY,
   value JSONB NOT NULL DEFAULT '{}',
@@ -48,4 +48,7 @@ CREATE POLICY "Allow public update bill_queue" ON bill_queue FOR UPDATE USING (t
 -- 3. Forms shown on each staff member's page (NULL = all forms)
 ALTER TABLE employees ADD COLUMN IF NOT EXISTS allowed_forms JSONB;
 
--- 4. After running this, open Employees > Attendance at the salon and tap "Re-capture Shop WiFi"
+-- 4. Attendance no longer uses the shop WiFi; remove the old setting
+DELETE FROM shop_settings WHERE key = 'shop_wifi';
+
+-- 5. After running this, open Employees > Attendance at the salon and tap "Set Shop Location"
